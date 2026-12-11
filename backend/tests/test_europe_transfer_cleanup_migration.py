@@ -1,17 +1,18 @@
 """Module for backend tests test_europe_transfer_cleanup_migration."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
+from pathlib import Path
 from typing import Never, cast
 
 import app.database_manager as database_manager_module
 import app.migrations.migrate_europe_iban_reclassification as migration_module
 import app.migrations.run_migrations as run_migrations_module
 import pytest
+from app import config
 from app.migrations.migrate_europe_iban_reclassification import (
-    KNOWN_IBAN_ROLE_MAP,
-    KNOWN_LOCAL_ACCOUNT_ROLE_MAP,
     _contains_known_iban,
+    _load_account_roles,
     migrate_europe_iban_reclassification,
 )
 from app.migrations.run_migrations import MIGRATIONS, run_migrations
@@ -33,6 +34,15 @@ from sqlalchemy.orm import Session
 
 EXPECTED_RECOMPUTED_EXPENSES: float = 150.0
 EXPECTED_RECOMPUTED_EXPENSE_COUNT: int = 2
+
+
+@pytest.fixture(autouse=True)
+def account_roles_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(config, "settings", replace(config.settings, data_dir=tmp_path))
+    example = Path(__file__).resolve().parents[1] / "europe-account-roles.example.json"
+    destination = tmp_path / "europe-account-roles.local.json"
+    destination.write_bytes(example.read_bytes())
+    return destination
 
 
 @dataclass(frozen=True)
@@ -294,9 +304,7 @@ def _assert_reclassification_results(
     assert refreshed_pattern is not None
     assert refreshed_pattern.active is False
 
-    refreshed_loan_payment = db_session.get(
-        Transaction, fixture.europe_loan_payment_id
-    )
+    refreshed_loan_payment = db_session.get(Transaction, fixture.europe_loan_payment_id)
     assert refreshed_loan_payment is not None
     assert refreshed_loan_payment.transaction_type == TransactionType.TRANSFER
     assert (
@@ -338,13 +346,9 @@ def _assert_reclassification_results(
     assert refreshed_wise.transaction_type == TransactionType.EXPENSE
     assert refreshed_wise.transfer_category is None
 
-    refreshed_parser_artifact = db_session.get(
-        Transaction, fixture.parser_artifact_id
-    )
+    refreshed_parser_artifact = db_session.get(Transaction, fixture.parser_artifact_id)
     assert refreshed_parser_artifact is not None
-    assert refreshed_parser_artifact.description.endswith(
-        "-2 IBAN BE00001000000001"
-    )
+    assert refreshed_parser_artifact.description.endswith("-2 IBAN BE00001000000001")
     assert refreshed_parser_artifact.transaction_type == TransactionType.EXPENSE
     assert refreshed_parser_artifact.transfer_category is None
 
@@ -395,10 +399,14 @@ def _assert_recomputed_statistics(db_session: Session) -> None:
 
 
 def test_contains_known_iban_returns_single_match_only() -> None:
+    roles = _load_account_roles()
     """Verify contains known iban returns single match only."""
-    assert _contains_known_iban("IBAN BE00003000000003") == "BE00003000000003"
-    assert _contains_known_iban("IBAN BE00003000000003 and BE00004000000004") is None
-    assert _contains_known_iban("nothing to see here") is None
+    assert _contains_known_iban(roles, "IBAN BE00003000000003") == "BE00003000000003"
+    assert (
+        _contains_known_iban(roles, "IBAN BE00003000000003 and BE00004000000004")
+        is None
+    )
+    assert _contains_known_iban(roles, "nothing to see here") is None
 
 
 def test_migrate_europe_iban_reclassification_rewrites_only_deterministic_rows(
@@ -430,6 +438,7 @@ def test_migrate_europe_iban_reclassification_rewrites_only_deterministic_rows(
 def test_run_migrations_reclassifies_settlement_imported_after_baseline(
     db_session: Session,
 ) -> None:
+    roles = _load_account_roles()
     """Verify recurring startup cleanup handles a post-baseline settlement."""
     run_migrations()
     recorded_names = set(
@@ -439,12 +448,12 @@ def test_run_migrations_reclassifies_settlement_imported_after_baseline(
 
     local_identifier = next(
         identifier
-        for identifier, role in KNOWN_LOCAL_ACCOUNT_ROLE_MAP.items()
+        for identifier, role in roles.local_identifiers.items()
         if role == "cash_account"
     )
     reimbursement_identifier = next(
         identifier
-        for identifier, role in KNOWN_IBAN_ROLE_MAP.items()
+        for identifier, role in roles.ibans.items()
         if role == "credit_reimbursement_account"
     )
     settlement = _create_transaction(
@@ -685,3 +694,29 @@ def test_migrate_europe_iban_reclassification_rolls_back_when_recompute_fails(
     assert refreshed.transfer_category is None
     assert refreshed.expense_category == ExpenseCategory.CREDIT_PAYMENT
     assert db_session.query(FinancialStatistics).count() == 0
+
+
+def test_invalid_account_roles_are_rejected_before_migration(
+    db_session: Session, account_roles_config: Path
+) -> None:
+    account_roles_config.write_text(
+        '{"ibans": {"invalid-identifier": "cash_account"}}', encoding="utf-8"
+    )
+
+    with pytest.raises(
+        ValueError, match="Invalid Europe account roles configuration"
+    ) as error:
+        migrate_europe_iban_reclassification(db_session)
+
+    assert "invalid-identifier" not in str(error.value)
+
+
+def test_missing_account_roles_leave_identifier_matching_disabled(
+    account_roles_config: Path,
+) -> None:
+    account_roles_config.unlink()
+
+    roles = _load_account_roles()
+
+    assert roles.ibans == {}
+    assert roles.local_identifiers == {}

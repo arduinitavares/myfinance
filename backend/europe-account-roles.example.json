@@ -1,0 +1,11 @@
+{
+  "ibans": {
+    "BE00001000000001": "cash_account",
+    "BE00002000000002": "cash_account",
+    "BE00003000000003": "credit_reimbursement_account",
+    "BE00004000000004": "loan_account"
+  },
+  "local_identifiers": {
+    "00000000001": "cash_account"
+  }
+}
