@@ -167,6 +167,23 @@ MYFINANCE_ENV=development PYTHONPATH=backend uv run --frozen \
   python -m app.cli.database reset --scope transactions --yes
 ```
 
+### Local Europe account roles
+
+The Europe reclassification migration reads `europe-account-roles.local.json`
+from the backend data directory on each run. For the default data directory,
+copy `backend/europe-account-roles.example.json` to
+`backend/app/data/europe-account-roles.local.json`. If you set
+`MYFINANCE_DATA_DIR`, place the file in that directory and keep it private.
+
+Replace the artificial examples with your own compact, uppercase Belgian IBANs
+and their roles. The supported roles are `cash_account`,
+`credit_reimbursement_account`, and `loan_account`. You can add legacy numeric
+local account aliases under `local_identifiers`. On Unix, keep the private file
+readable only by the user running the backend (`chmod 600`).
+
+With no file, the migration skips account-role matching. Other migration checks
+still run. An invalid file stops the migration before it changes transactions.
+
 ## Local network boundary
 
 The backend is for a single trusted device and is not a public internet service. CORS lets browser scripts read backend responses only when their origin exactly matches `MYFINANCE_FRONTEND_ORIGIN`; it does not authenticate callers or block direct HTTP requests. Docker Compose binds both published ports to `127.0.0.1` and sets the browser origin to `http://localhost:8080`. That loopback binding, or a trusted tunnel or VPN for remote access, is the network boundary. The current PIN is not an authentication boundary.

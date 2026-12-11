@@ -1,9 +1,13 @@
 """Module for backend app migrations migrate_europe_iban_reclassification."""
 
+import json
 import logging
+import re
+from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app import config
 from app.models.classification import RecurrencePattern
 from app.models.imports import ImportSession
 from app.models.transaction import Transaction, TransactionType, TransferCategory
@@ -13,17 +17,50 @@ from app.services.statistics_service import StatisticsService
 logger: logging.Logger = logging.getLogger(__name__)
 
 
-KNOWN_IBAN_ROLE_MAP: dict[str, str] = {
-    "BE00001000000001": "cash_account",
-    "BE00002000000002": "cash_account",
-    "BE00003000000003": "credit_reimbursement_account",
-    "BE00004000000004": "loan_account",
-}
+_ACCOUNT_ROLES_FILENAME = "europe-account-roles.local.json"
+_ACCOUNT_ROLES = {"cash_account", "credit_reimbursement_account", "loan_account"}
 
-KNOWN_LOCAL_ACCOUNT_ROLE_MAP: dict[str, str] = {
-    **KNOWN_IBAN_ROLE_MAP,
-    "00000000001": "cash_account",
-}
+
+@dataclass(frozen=True)
+class _AccountRoles:
+    ibans: dict[str, str]
+    local_identifiers: dict[str, str]
+
+
+def _load_account_roles() -> _AccountRoles:
+    filename = config.settings.data_dir / _ACCOUNT_ROLES_FILENAME
+    try:
+        payload = json.loads(filename.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _AccountRoles({}, {})
+    except (OSError, ValueError):
+        raise ValueError("Invalid Europe account roles configuration") from None
+
+    if not isinstance(payload, dict) or payload.keys() - {"ibans", "local_identifiers"}:
+        raise ValueError("Invalid Europe account roles configuration")
+
+    ibans = _parse_account_role_map(payload.get("ibans"), r"BE[0-9]{14}")
+    aliases = _parse_account_role_map(
+        payload.get("local_identifiers", {}), r"[0-9]{11,12}"
+    )
+    return _AccountRoles(ibans, ibans | aliases)
+
+
+def _parse_account_role_map(value: object, identifier_pattern: str) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("Invalid Europe account roles configuration")
+    roles: dict[str, str] = {}
+    for identifier, role in value.items():
+        if (
+            not isinstance(identifier, str)
+            or re.fullmatch(identifier_pattern, identifier) is None
+            or not isinstance(role, str)
+            or role not in _ACCOUNT_ROLES
+        ):
+            raise ValueError("Invalid Europe account roles configuration")
+        roles[identifier] = role
+    return roles
+
 
 BEOBANK_MASTERCARD_EXTRACTOR_ID: str = "beobank_mastercard_pdf_v1"
 type MigrationSummary = dict[str, int]
@@ -37,40 +74,44 @@ def _normalize_identifier(value: str | None) -> str | None:
     return normalized or None
 
 
-def _known_role_for_iban(normalized: str | None) -> str | None:
+def _known_role_for_iban(roles: _AccountRoles, normalized: str | None) -> str | None:
     if normalized is None:
         return None
-    return KNOWN_IBAN_ROLE_MAP.get(normalized)
+    return roles.ibans.get(normalized)
 
 
-def _known_role_for_local_identifier(normalized: str | None) -> str | None:
+def _known_role_for_local_identifier(
+    roles: _AccountRoles, normalized: str | None
+) -> str | None:
     if normalized is None:
         return None
-    return KNOWN_LOCAL_ACCOUNT_ROLE_MAP.get(normalized)
+    return roles.local_identifiers.get(normalized)
 
 
-def _contains_known_iban(text: str | None) -> str | None:
-    matches = _known_ibans_in_text(text)
+def _contains_known_iban(roles: _AccountRoles, text: str | None) -> str | None:
+    matches = _known_ibans_in_text(roles, text)
     if len(matches) != 1:
         return None
     return next(iter(matches))
 
 
-def _known_ibans_in_text(text: str | None) -> set[str]:
+def _known_ibans_in_text(roles: _AccountRoles, text: str | None) -> set[str]:
     normalized_text = _normalize_identifier(text)
     if normalized_text is None:
         return set()
 
     matches: set[str] = set()
-    for iban in KNOWN_IBAN_ROLE_MAP:
+    for iban in roles.ibans:
         if iban in normalized_text:
             matches.add(iban)
     return matches
 
 
-def _local_role_for_transaction(db: Session, transaction: Transaction) -> str | None:
+def _local_role_for_transaction(
+    roles: _AccountRoles, db: Session, transaction: Transaction
+) -> str | None:
     local_role = _known_role_for_local_identifier(
-        _normalize_identifier(transaction.account_number)
+        roles, _normalize_identifier(transaction.account_number)
     )
     if local_role is not None:
         return local_role
@@ -102,24 +143,28 @@ def _is_europe_target_transaction(db: Session, transaction: Transaction) -> bool
     )
 
 
-def _counterparty_role_for_transaction(transaction: Transaction) -> str | None:
-    counterparty_ibans = _counterparty_signal_ibans(transaction)
+def _counterparty_role_for_transaction(
+    roles: _AccountRoles, transaction: Transaction
+) -> str | None:
+    counterparty_ibans = _counterparty_signal_ibans(roles, transaction)
     if len(counterparty_ibans) != 1:
         return None
-    return _known_role_for_iban(next(iter(counterparty_ibans)))
+    return _known_role_for_iban(roles, next(iter(counterparty_ibans)))
 
 
-def _counterparty_signal_ibans(transaction: Transaction) -> set[str]:
+def _counterparty_signal_ibans(
+    roles: _AccountRoles, transaction: Transaction
+) -> set[str]:
     counterparty_ibans: set[str] = set()
 
     normalized_counterparty = _normalize_identifier(transaction.counterparty_account)
-    if normalized_counterparty in KNOWN_IBAN_ROLE_MAP:
+    if normalized_counterparty in roles.ibans:
         counterparty_ibans.add(normalized_counterparty)
 
     counterparty_ibans.update(
-        _known_ibans_in_text(transaction.import_source_description)
+        _known_ibans_in_text(roles, transaction.import_source_description)
     )
-    counterparty_ibans.update(_known_ibans_in_text(transaction.description))
+    counterparty_ibans.update(_known_ibans_in_text(roles, transaction.description))
     return counterparty_ibans
 
 
@@ -236,6 +281,7 @@ def _new_summary() -> MigrationSummary:
 
 
 def _migrate_transaction(
+    roles: _AccountRoles,
     db: Session,
     transaction: Transaction,
     summary: MigrationSummary,
@@ -252,7 +298,9 @@ def _migrate_transaction(
         summary["skipped_parser_artifact"] += 1
         return
 
-    desired_category = _desired_category_for_transaction(db, transaction, summary)
+    desired_category = _desired_category_for_transaction(
+        roles, db, transaction, summary
+    )
     if desired_category is None:
         return
 
@@ -266,17 +314,18 @@ def _migrate_transaction(
 
 
 def _desired_category_for_transaction(
+    roles: _AccountRoles,
     db: Session,
     transaction: Transaction,
     summary: MigrationSummary,
 ) -> TransferCategory | None:
-    local_role = _local_role_for_transaction(db, transaction)
-    counterparty_ibans = _counterparty_signal_ibans(transaction)
+    local_role = _local_role_for_transaction(roles, db, transaction)
+    counterparty_ibans = _counterparty_signal_ibans(roles, transaction)
     if len(counterparty_ibans) > 1:
         summary["skipped_ambiguous"] += 1
         return None
 
-    counterparty_role = _counterparty_role_for_transaction(transaction)
+    counterparty_role = _counterparty_role_for_transaction(roles, transaction)
     if local_role is None or counterparty_role is None:
         summary["skipped_no_signal"] += 1
         return None
@@ -341,6 +390,7 @@ def _recompute_aggregates(db: Session, summary: MigrationSummary) -> None:
 
 def migrate_europe_iban_reclassification(db: Session) -> MigrationSummary:
     """Handle migrate europe iban reclassification."""
+    roles = _load_account_roles()
     summary = _new_summary()
     corrected_transaction_ids: list[int] = []
 
@@ -350,7 +400,7 @@ def migrate_europe_iban_reclassification(db: Session) -> MigrationSummary:
 
             for transaction in transactions:
                 _migrate_transaction(
-                    db, transaction, summary, corrected_transaction_ids
+                    roles, db, transaction, summary, corrected_transaction_ids
                 )
 
             db.flush()

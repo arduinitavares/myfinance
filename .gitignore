@@ -45,3 +45,8 @@ PRD*.md
 /backend/tests/.tmp/
 /bank_files/
 pyrepo-check-*.log
+
+# Local review archives and browser captures of private finance data.
+/.superpowers/sdd/
+/output/confirm-click-verification/
+/output/playwright/
